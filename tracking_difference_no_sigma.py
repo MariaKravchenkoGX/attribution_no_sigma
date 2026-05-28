@@ -782,10 +782,32 @@ def _load_accrued_income_amounts(dates):
     df["RECLAIM_AMOUNT_REAL"] = reclaim_base
     df["DIV_ADJ_AMOUNT"] = earned_base.where(div_adj_mask, 0.0)
 
-    grouped = df.groupby(["TICKER", "DATE"], as_index=False)[[
+    # Sigma's WH discrepancy lookup keys off Ex-Date, while the other accrued
+    # income buckets key off Position Date. Keep those date grains separate
+    # before merging them back into the shared attribution factor table.
+    df["POSITION_DATE_KEY"] = position_date.fillna(df["DATE"])
+    df["EX_DATE_KEY"] = ex_date
+
+    position_grouped = df.groupby(["TICKER", "POSITION_DATE_KEY"], as_index=False)[[
+        "SL_AMOUNT", "FEE_AMOUNT", "RECLAIM_AMOUNT_REAL", "DIV_ADJ_AMOUNT",
+    ]].sum()
+    position_grouped = position_grouped.rename(columns={"POSITION_DATE_KEY": "DATE"})
+
+    wh_grouped = (
+        df[df["EX_DATE_KEY"].notna()]
+        .groupby(["TICKER", "EX_DATE_KEY"], as_index=False)[["WH_AMOUNT"]]
+        .sum()
+        .rename(columns={"EX_DATE_KEY": "DATE"})
+    )
+
+    grouped = position_grouped.merge(wh_grouped, on=["TICKER", "DATE"], how="outer")
+    for col in [
         "SL_AMOUNT", "FEE_AMOUNT", "WH_AMOUNT",
         "RECLAIM_AMOUNT_REAL", "DIV_ADJ_AMOUNT",
-    ]].sum()
+    ]:
+        if col not in grouped.columns:
+            grouped[col] = 0.0
+        grouped[col] = pd.to_numeric(grouped[col], errors="coerce").fillna(0.0)
     return grouped
 
 
