@@ -132,7 +132,10 @@ log = logging.getLogger(__name__)
 # ===========================================================================
 LOCAL_DIR = Path(__file__).parent
 TEMPLATE = LOCAL_DIR / "Daily_Tracking_Difference_Master_Template.xlsx"
-OUTPUT_DIR = LOCAL_DIR
+OUTPUT_DIR = Path(
+    r"X:\PM & Operations\Portfolio Management\Portfolio Review"
+    r"\Automated Reports\Automated TD MK"
+)
 ARCHIVE_DIR = LOCAL_DIR / "Archive"
 CSV_PATH = LOCAL_DIR / "my_runs_no_sigma.csv"
 INDEX_MAP_PATH = LOCAL_DIR / "tracking_difference_index_map.csv"
