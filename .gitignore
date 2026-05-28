@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+~$*
+my_runs_no_sigma.csv
+Daily_Tracking_Difference_20*.xlsx
+*_review.xlsx
+*_check.xlsx
+*_bbg*.xlsx
+*_holidayfix.xlsx
+_inspect_*.py
+_probe_*.py
+
