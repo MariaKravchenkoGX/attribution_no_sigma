@@ -159,6 +159,8 @@ MAP_FUND_PATH = Path(
 TICKER_COL_IDX = 0
 FLAG_COL_IDX = 14
 COMMENT_HEADER = "Comment"
+COMMENT_DATE_RE = re.compile(r"^\s*(\d{1,2})/(\d{1,2})\b")
+COMMENT_EXPIRY_BD = 6
 DATA_START_CELL = "A2"
 MY_RUNS_COLUMNS = ["run_id", "fund", "asof_date", "index_date", "pro_forma_date", "source_report"]
 ATTRIBUTION_SHEET_NAME = "Attribution"
@@ -2211,10 +2213,65 @@ def _find_comment_column_openpyxl(sheet):
     return 16
 
 
-def _carry_forward_comments_openpyxl(prev_report_path, output_path):
-    # type: (Path, Path) -> int
+def _infer_report_date_from_path(path):
+    # type: (Path) -> Optional[date]
+    """Infer the YYYYMMDD report date from a workbook filename."""
+    match = re.search(r"Daily_Tracking_Difference_(\d{8})", Path(path).name)
+    if not match:
+        return None
+    try:
+        return datetime.strptime(match.group(1), "%Y%m%d").date()
+    except ValueError:
+        return None
+
+
+def _parse_comment_date(comment, report_date):
+    # type: (object, date) -> Optional[date]
+    """Extract a leading m/d date from a comment in the report year."""
+    if comment is None or report_date is None:
+        return None
+    match = COMMENT_DATE_RE.match(str(comment).strip())
+    if not match:
+        return None
+    try:
+        parsed = date(report_date.year, int(match.group(1)), int(match.group(2)))
+    except ValueError:
+        return None
+    if parsed > report_date:
+        try:
+            parsed = date(report_date.year - 1, parsed.month, parsed.day)
+        except ValueError:
+            return None
+    return parsed
+
+
+def _business_day_age(start_date, end_date):
+    # type: (date, date) -> int
+    """Count US business days from start_date up to, but not including, end_date."""
+    if start_date is None or end_date is None or start_date >= end_date:
+        return 0
+    end_inclusive = pd.Timestamp(end_date) - pd.Timedelta(days=1)
+    if pd.Timestamp(start_date) > end_inclusive:
+        return 0
+    return len(pd.date_range(start=start_date, end=end_inclusive, freq=US_BD))
+
+
+def _should_carry_comment(comment, report_date):
+    # type: (object, Optional[date]) -> bool
+    """Return False for dated comments older than the configured expiry."""
+    comment_date = _parse_comment_date(comment, report_date)
+    if comment_date is None:
+        return True
+    return _business_day_age(comment_date, report_date) <= COMMENT_EXPIRY_BD
+
+
+def _carry_forward_comments_openpyxl(prev_report_path, output_path, report_date=None):
+    # type: (Path, Path, Optional[date]) -> int
     """Fallback comment carry-forward when Excel COM cannot open a workbook."""
     import openpyxl
+
+    if report_date is None:
+        report_date = _infer_report_date_from_path(output_path)
 
     prev_wb = None
     today_wb = None
@@ -2235,7 +2292,7 @@ def _carry_forward_comments_openpyxl(prev_report_path, output_path):
                 continue
             ticker_key = str(ticker).strip().upper()
             comment_text = str(comment).strip()
-            if ticker_key and comment_text:
+            if ticker_key and comment_text and _should_carry_comment(comment_text, report_date):
                 comment_by_ticker[ticker_key] = comment
 
         if not comment_by_ticker:
@@ -2268,8 +2325,8 @@ def _carry_forward_comments_openpyxl(prev_report_path, output_path):
             today_wb.close()
 
 
-def carry_forward_comments(prev_report_path, output_path, comment_col="P"):
-    # type: (Path, Path, str) -> int
+def carry_forward_comments(prev_report_path, output_path, comment_col="P", report_date=None):
+    # type: (Path, Path, str, Optional[date]) -> int
     """Carry comments from the previous report into today's report by ticker.
 
     Uses xlwings (Excel COM) to preserve workbook formatting.  The legacy
@@ -2284,6 +2341,8 @@ def carry_forward_comments(prev_report_path, output_path, comment_col="P"):
         return 0
     prev_report_path = Path(prev_report_path)
     output_path = Path(output_path)
+    if report_date is None:
+        report_date = _infer_report_date_from_path(output_path)
     if not prev_report_path.exists():
         log.info("No previous report for comment carry-forward: %s", prev_report_path.name)
         return 0
@@ -2319,6 +2378,7 @@ def carry_forward_comments(prev_report_path, output_path, comment_col="P"):
         prev_wb = None
 
         comment_by_ticker = {}
+        stale_count = 0
         for ticker, comment in zip(prev_tickers, prev_comments):
             if ticker is None or comment is None:
                 continue
@@ -2327,10 +2387,15 @@ def carry_forward_comments(prev_report_path, output_path, comment_col="P"):
                 continue
             comment_text = str(comment).strip()
             if comment_text:
-                comment_by_ticker[ticker_key] = comment
+                if _should_carry_comment(comment_text, report_date):
+                    comment_by_ticker[ticker_key] = comment
+                else:
+                    stale_count += 1
 
+        if stale_count:
+            log.info("Skipped %d stale dated comment(s) from %s", stale_count, prev_report_path.name)
         if not comment_by_ticker:
-            log.info("No comments found in column %s of %s", prev_comment_col, prev_report_path.name)
+            log.info("No current comments to carry forward from %s", prev_report_path.name)
             return 0
 
         # Write comments into today's report
@@ -2379,7 +2444,7 @@ def carry_forward_comments(prev_report_path, output_path, comment_col="P"):
     except Exception as exc:
         log.warning("xlwings comment carry-forward failed; trying openpyxl fallback: %s", exc)
         try:
-            carried = _carry_forward_comments_openpyxl(prev_report_path, output_path)
+            carried = _carry_forward_comments_openpyxl(prev_report_path, output_path, report_date)
             if carried:
                 log.info("Carried forward %d comment(s) from %s with openpyxl fallback",
                          carried, prev_report_path.name)
@@ -2720,7 +2785,7 @@ def main(run_date=None, dry_run=False, output_path=None):
     # --- Step 2b: Carry forward comments from previous BD report (column P) ---
     try:
         carried = (
-            carry_forward_comments(prev_report, OUTPUT_PATH, comment_col="P")
+            carry_forward_comments(prev_report, OUTPUT_PATH, comment_col="P", report_date=today)
             if prev_report is not None
             else 0
         )
