@@ -1982,7 +1982,7 @@ def detect_flagged_funds(df):
     if len(df.columns) >= FLAG_COL_IDX + 1:
         flag_col = df.columns[FLAG_COL_IDX]
         mask = df[flag_col].astype(str).str.strip().str.lower().eq("flag")
-        return df.loc[mask, ticker_col].dropna().unique().tolist()
+        return sorted(df.loc[mask, ticker_col].dropna().astype(str).str.strip().unique().tolist())
 
     latest_col = "T_1" if "T_1" in df.columns else df.columns[2] if len(df.columns) > 2 else None
     one_week_col = (
@@ -2000,7 +2000,7 @@ def detect_flagged_funds(df):
         latest.abs().gt(3).fillna(False)
         | one_week.abs().ge(5).fillna(False)
     )
-    return df.loc[mask, ticker_col].dropna().astype(str).str.strip().unique().tolist()
+    return sorted(df.loc[mask, ticker_col].dropna().astype(str).str.strip().unique().tolist())
 
 def _read_flags_from_workbook(output_path, data_row_count):
     # type: (Path, int) -> List[str]
@@ -2114,25 +2114,44 @@ def _update_run_info_flags(output_path, flagged):
 def _apply_tracking_difference_formulas(sheet, rows_written):
     # type: (xw.Sheet, int) -> None
     """Apply display and flag formulas by ticker instead of template row."""
-    for row in range(2, rows_written + 2):
-        ticker = sheet.range("A{}".format(row)).value
+    if rows_written <= 0:
+        return
+
+    first_row = 2
+    last_row = rows_written + 1
+    tickers = _range_values_as_list(sheet.range("A{}:A{}".format(first_row, last_row)).value)
+    source_cols = ["C", "D", "E", "F", "G", "H"]
+    display_formulas = []
+    flag_formulas = []
+    rssl_rows = []
+
+    for offset, ticker in enumerate(tickers):
+        row = first_row + offset
         decimals = 4 if str(ticker).strip().upper() == "RSSL" else 0
-        bps_format = (
-            '0.0000 "bps";[Red]-0.0000 "bps";0.0000 "bps"'
-            if decimals == 4
-            else '0 "bps";[Red]-0 "bps";0 "bps"'
-        )
-        source_cols = ["C", "D", "E", "F", "G", "H"]
-        display_cols = ["I", "J", "K", "L", "M", "N"]
-        for source_col, display_col in zip(source_cols, display_cols):
-            sheet.range("{}{}".format(display_col, row)).formula = (
-                '=IF({source}{row}="","",ROUND({source}{row},{decimals}))'
-            ).format(source=source_col, row=row, decimals=decimals)
-            sheet.range("{}{}".format(display_col, row)).number_format = bps_format
-        sheet.range("O{}".format(row)).formula = (
+        if decimals == 4:
+            rssl_rows.append(row)
+        display_formulas.append([
+            '=IF({source}{row}="","",ROUND({source}{row},{decimals}))'.format(
+                source=source_col,
+                row=row,
+                decimals=decimals,
+            )
+            for source_col in source_cols
+        ])
+        flag_formulas.append([(
             '=IF(AND(C{row}="",H{row}=""),"",'
             'IF(OR(ABS(C{row})>3,ABS(H{row})>=5),"Flag",""))'
-        ).format(row=row)
+        ).format(row=row)])
+
+    display_range = sheet.range("I{}:N{}".format(first_row, last_row))
+    display_range.formula = display_formulas
+    display_range.number_format = '0 "bps";[Red]-0 "bps";0 "bps"'
+    for row in rssl_rows:
+        sheet.range("I{}:N{}".format(row, row)).number_format = (
+            '0.0000 "bps";[Red]-0.0000 "bps";0.0000 "bps"'
+        )
+
+    sheet.range("O{}:O{}".format(first_row, last_row)).formula = flag_formulas
 
 
 
@@ -2265,16 +2284,20 @@ def _should_carry_comment(comment, report_date):
     return _business_day_age(comment_date, report_date) <= COMMENT_EXPIRY_BD
 
 
-def _carry_forward_comments_openpyxl(prev_report_path, output_path, report_date=None):
-    # type: (Path, Path, Optional[date]) -> int
-    """Fallback comment carry-forward when Excel COM cannot open a workbook."""
+def _load_current_comments_from_report(prev_report_path, report_date=None):
+    # type: (Optional[Path], Optional[date]) -> Dict[str, object]
+    """Return current, non-stale comments keyed by FUND ticker."""
     import openpyxl
 
-    if report_date is None:
-        report_date = _infer_report_date_from_path(output_path)
+    if prev_report_path is None:
+        return {}
+
+    prev_report_path = Path(prev_report_path)
+    if not prev_report_path.exists():
+        log.info("No previous report for comment carry-forward: %s", prev_report_path.name)
+        return {}
 
     prev_wb = None
-    today_wb = None
     try:
         prev_wb = openpyxl.load_workbook(str(prev_report_path), data_only=True, read_only=True)
         prev_sheet = (
@@ -2285,6 +2308,7 @@ def _carry_forward_comments_openpyxl(prev_report_path, output_path, report_date=
         prev_comment_col = _find_comment_column_openpyxl(prev_sheet)
 
         comment_by_ticker = {}
+        stale_count = 0
         for row in prev_sheet.iter_rows(min_row=2, max_row=prev_sheet.max_row):
             ticker = row[0].value if row else None
             comment = row[prev_comment_col - 1].value if len(row) >= prev_comment_col else None
@@ -2292,12 +2316,37 @@ def _carry_forward_comments_openpyxl(prev_report_path, output_path, report_date=
                 continue
             ticker_key = str(ticker).strip().upper()
             comment_text = str(comment).strip()
-            if ticker_key and comment_text and _should_carry_comment(comment_text, report_date):
+            if not ticker_key or not comment_text:
+                continue
+            if _should_carry_comment(comment_text, report_date):
                 comment_by_ticker[ticker_key] = comment
+            else:
+                stale_count += 1
 
+        if stale_count:
+            log.info("Skipped %d stale dated comment(s) from %s", stale_count, prev_report_path.name)
         if not comment_by_ticker:
-            return 0
+            log.info("No current comments to carry forward from %s", prev_report_path.name)
+        return comment_by_ticker
+    finally:
+        if prev_wb is not None:
+            prev_wb.close()
 
+
+def _carry_forward_comments_openpyxl(prev_report_path, output_path, report_date=None):
+    # type: (Path, Path, Optional[date]) -> int
+    """Fallback comment carry-forward when Excel COM cannot open a workbook."""
+    import openpyxl
+
+    if report_date is None:
+        report_date = _infer_report_date_from_path(output_path)
+
+    comment_by_ticker = _load_current_comments_from_report(prev_report_path, report_date)
+    if not comment_by_ticker:
+        return 0
+
+    today_wb = None
+    try:
         today_wb = openpyxl.load_workbook(str(output_path))
         today_sheet = (
             today_wb["Daily Tracking Difference"]
@@ -2319,8 +2368,6 @@ def _carry_forward_comments_openpyxl(prev_report_path, output_path, report_date=
             today_wb.save(str(output_path))
         return carried
     finally:
-        if prev_wb is not None:
-            prev_wb.close()
         if today_wb is not None:
             today_wb.close()
 
@@ -2474,8 +2521,15 @@ def carry_forward_comments(prev_report_path, output_path, comment_col="P", repor
 # ===========================================================================
 # EXCEL WRITER
 # ===========================================================================
-def write_tracking_difference_workbook(template_path, output_path, df, run_info, attribution_df=None):
-    # type: (Path, Path, pd.DataFrame, dict, Optional[pd.DataFrame]) -> dict
+def write_tracking_difference_workbook(
+    template_path,
+    output_path,
+    df,
+    run_info,
+    attribution_df=None,
+    comments_by_ticker=None,
+):
+    # type: (Path, Path, pd.DataFrame, dict, Optional[pd.DataFrame], Optional[Dict[str, object]]) -> dict
     """Open template, write data at A2 (no headers), write attribution data
     to Attribution sheet at A1 (with headers), write Run Info sheet,
     SaveAs to output_path.
@@ -2506,6 +2560,14 @@ def write_tracking_difference_workbook(template_path, output_path, df, run_info,
         data_sheet.range(DATA_START_CELL).options(index=False, header=False).value = df
         rows_written = len(df)
         _apply_tracking_difference_formulas(data_sheet, rows_written)
+
+        if comments_by_ticker:
+            comment_col = find_comment_column(data_sheet) or "P"
+            comments = []
+            for ticker in df.iloc[:, TICKER_COL_IDX].tolist():
+                ticker_key = "" if ticker is None else str(ticker).strip().upper()
+                comments.append(comments_by_ticker.get(ticker_key))
+            data_sheet.range("{}2".format(comment_col)).options(transpose=True).value = comments
 
         # Write attribution data to Attribution sheet (A1, with headers)
         if attribution_df is not None:
@@ -2767,53 +2829,47 @@ def main(run_date=None, dry_run=False, output_path=None):
     else:
         total_funds = 0
 
-    # Write workbook first with placeholder flagged list (populated after recalc)
+    flagged = detect_flagged_funds(df)
+    comment_by_ticker = (
+        _load_current_comments_from_report(prev_report, today)
+        if prev_report is not None
+        else {}
+    )
+    carried_comments = 0
+    if comment_by_ticker and len(df.columns) > TICKER_COL_IDX:
+        carried_comments = sum(
+            1
+            for ticker in df.iloc[:, TICKER_COL_IDX].tolist()
+            if str(ticker).strip().upper() in comment_by_ticker
+        )
+
+    # Write workbook with comments and Run Info in one Excel pass.
     run_info = {
         "run_date": today.strftime("%Y-%m-%d"),
         "total_funds": total_funds,
-        "flagged_funds": [],
+        "flagged_funds": flagged,
         "errors": errors,
     }
     try:
-        counts = write_tracking_difference_workbook(TEMPLATE, OUTPUT_PATH, df, run_info, attribution_df=attribution_df)
+        counts = write_tracking_difference_workbook(
+            TEMPLATE,
+            OUTPUT_PATH,
+            df,
+            run_info,
+            attribution_df=attribution_df,
+            comments_by_ticker=comment_by_ticker,
+        )
         print("[OK] Wrote {} rows -> {}".format(counts["rows_written"], OUTPUT_PATH.name))
     except Exception as e:
         errors.append("Excel write failed: {}".format(e))
         print("[FAIL] {}".format(errors[-1]))
         return 1
 
-    # --- Step 2b: Carry forward comments from previous BD report (column P) ---
-    try:
-        carried = (
-            carry_forward_comments(prev_report, OUTPUT_PATH, comment_col="P", report_date=today)
-            if prev_report is not None
-            else 0
-        )
-        if carried:
-            print("[OK] Carried forward {} comment(s) from {}".format(carried, prev_report.name))
-        else:
-            print("[INFO] No comments to carry forward")
-    except Exception as e:
-        errors.append("Comment carry-forward failed: {}".format(e))
-        print("[WARN] {}".format(errors[-1]))
-
-    # --- Step 3: Detect flagged funds from the saved workbook (post-recalc) ---
-    flagged = []
-    try:
-        flagged = _read_flags_from_workbook(OUTPUT_PATH, len(df))
-        print("[INFO] Flagged funds (from workbook): {}".format(flagged if flagged else "None"))
-    except Exception as e:
-        errors.append("Flag detection from workbook failed, falling back to DataFrame: {}".format(e))
-        print("[WARN] {}".format(errors[-1]))
-        flagged = detect_flagged_funds(df)
-        print("[INFO] Flagged funds (fallback): {}".format(flagged if flagged else "None"))
-
-    # --- Step 3b: Update Run Info sheet with actual flagged funds ---
-    try:
-        _update_run_info_flags(OUTPUT_PATH, flagged)
-    except Exception as e:
-        errors.append("Run Info flag update failed: {}".format(e))
-        print("[WARN] {}".format(errors[-1]))
+    if carried_comments:
+        print("[OK] Carried forward {} comment(s) from {}".format(carried_comments, prev_report.name))
+    else:
+        print("[INFO] No comments to carry forward")
+    print("[INFO] Flagged funds: {}".format(flagged if flagged else "None"))
 
     # --- Step 4: Append to my_runs.csv ---
     try:
