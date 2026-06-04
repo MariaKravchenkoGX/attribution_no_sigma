@@ -1583,21 +1583,41 @@ def _fetch_bloomberg_dividends(tickers):
         log.warning("Bloomberg dividend lookup unavailable: %s", exc)
         return pd.DataFrame(columns=["TICKER", "DIV_EX_DATE", "DIV_AMOUNT"])
 
-    bbg_tickers = ["{} US Equity".format(t) for t in clean_tickers]
-    ticker_lookup = dict(zip(bbg_tickers, clean_tickers))
-    try:
-        raw = blp.bdp(tickers=bbg_tickers, flds=["DVD_EX_DT", "DVD_SH_LAST"])
-    except Exception as exc:
-        log.warning("Bloomberg dividend lookup failed: %s", exc)
+    def _bdp_with_retry(query_tickers):
+        last_exc = None
+        for attempt in range(3):
+            try:
+                return blp.bdp(tickers=query_tickers, flds=["DVD_EX_DT", "DVD_SH_LAST"])
+            except Exception as exc:
+                last_exc = exc
+                time.sleep(1.0 + attempt)
+        log.warning("Bloomberg dividend lookup failed for %d ticker(s): %s", len(query_tickers), last_exc)
+        return pd.DataFrame()
+
+    frames = []
+    for i in range(0, len(clean_tickers), 25):
+        chunk = clean_tickers[i:i + 25]
+        bbg_tickers = ["{} US Equity".format(t) for t in chunk]
+        part = _bdp_with_retry(bbg_tickers)
+        if part is None or part.empty:
+            continue
+        frames.append(part)
+
+    if not frames:
         return pd.DataFrame(columns=["TICKER", "DIV_EX_DATE", "DIV_AMOUNT"])
 
-    if raw is None or raw.empty:
-        return pd.DataFrame(columns=["TICKER", "DIV_EX_DATE", "DIV_AMOUNT"])
-
+    raw = pd.concat([
+        part.to_frame().T if isinstance(part, pd.Series) else part
+        for part in frames
+    ])
     if isinstance(raw, pd.Series):
         raw = raw.to_frame().T
     raw = raw.copy()
     raw.index = raw.index.astype(str)
+    ticker_lookup = {
+        "{} US Equity".format(t): t
+        for t in clean_tickers
+    }
     raw["TICKER"] = raw.index.map(ticker_lookup)
     col_lookup = {
         str(c).strip().lower().replace(" ", "_"): c
@@ -1716,6 +1736,11 @@ def fetch_attribution_factors(conn, asof_date=None):
     )
     raw = raw.merge(prev_nav, on=["TICKER", "PREV_DATE"], how="left")
 
+    if "One_Day_Return" in raw.columns:
+        raw["BLACKBAR_FUND_RETURN"] = pd.to_numeric(raw["One_Day_Return"], errors="coerce")
+    else:
+        raw["BLACKBAR_FUND_RETURN"] = pd.Series(pd.NA, index=raw.index, dtype="float64")
+
     dividends = _fetch_bloomberg_dividends(raw["TICKER"].dropna().unique().tolist())
     if not dividends.empty:
         raw = raw.merge(dividends, on="TICKER", how="left")
@@ -1732,6 +1757,19 @@ def fetch_attribution_factors(conn, asof_date=None):
         / pd.to_numeric(raw["PREV_NAV"], errors="coerce")
         - 1.0
     )
+    missing_dividend_fallback = (
+        raw["DIV_AMOUNT_USED"].fillna(0.0).eq(0.0)
+        & raw["BLACKBAR_FUND_RETURN"].notna()
+        & (raw["FUND_RETURN"] - raw["BLACKBAR_FUND_RETURN"]).abs().gt(0.0025)
+    )
+    if missing_dividend_fallback.any():
+        log.info(
+            "Using blackbar one-day return fallback for %d likely missing dividend row(s)",
+            int(missing_dividend_fallback.sum()),
+        )
+        raw.loc[missing_dividend_fallback, "FUND_RETURN"] = raw.loc[
+            missing_dividend_fallback, "BLACKBAR_FUND_RETURN"
+        ]
     mlpa_tax = _load_mlpa_tax_amounts(nav_dates)
     if not mlpa_tax.empty:
         mlpa_nav = raw_all[raw_all["TICKER"].eq("MLPA")][[
