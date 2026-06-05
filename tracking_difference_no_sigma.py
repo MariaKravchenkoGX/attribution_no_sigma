@@ -2149,6 +2149,27 @@ def _update_run_info_flags(output_path, flagged):
         raise
 
 
+def _report_business_dates(run_date, count=5):
+    # type: (date, int) -> List[datetime]
+    """Return the report's displayed business dates, newest first."""
+    current = previous_business_day(run_date)
+    dates = []
+    for _ in range(count):
+        dates.append(pd.Timestamp(current).to_pydatetime())
+        current = previous_business_day(current)
+    return dates
+
+
+def _apply_tracking_difference_headers(sheet, run_date):
+    # type: (xw.Sheet, date) -> None
+    """Anchor report date headers to the requested run date, not Excel TODAY()."""
+    dates = _report_business_dates(run_date)
+    sheet.range("C1:G1").value = dates
+    sheet.range("H1").value = "ONE_WEEK"
+    sheet.range("I1:M1").value = dates
+    sheet.range("N1").value = "ONE_WEEK"
+
+
 def _apply_tracking_difference_formulas(sheet, rows_written):
     # type: (xw.Sheet, int) -> None
     """Apply display and flag formulas by ticker instead of template row."""
@@ -2566,8 +2587,9 @@ def write_tracking_difference_workbook(
     run_info,
     attribution_df=None,
     comments_by_ticker=None,
+    run_date=None,
 ):
-    # type: (Path, Path, pd.DataFrame, dict, Optional[pd.DataFrame], Optional[Dict[str, object]]) -> dict
+    # type: (Path, Path, pd.DataFrame, dict, Optional[pd.DataFrame], Optional[Dict[str, object]], Optional[date]) -> dict
     """Open template, write data at A2 (no headers), write attribution data
     to Attribution sheet at A1 (with headers), write Run Info sheet,
     SaveAs to output_path.
@@ -2593,6 +2615,8 @@ def write_tracking_difference_workbook(
 
         # Write data to the Daily Tracking Difference sheet (by name, never index)
         data_sheet = wb.sheets["Daily Tracking Difference"]
+        if run_date is not None:
+            _apply_tracking_difference_headers(data_sheet, run_date)
 
         # Write DataFrame at A2 WITHOUT headers (data only, no index)
         data_sheet.range(DATA_START_CELL).options(index=False, header=False).value = df
@@ -2896,6 +2920,7 @@ def main(run_date=None, dry_run=False, output_path=None):
             run_info,
             attribution_df=attribution_df,
             comments_by_ticker=comment_by_ticker,
+            run_date=today,
         )
         print("[OK] Wrote {} rows -> {}".format(counts["rows_written"], OUTPUT_PATH.name))
     except Exception as e:
